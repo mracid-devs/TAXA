@@ -1,0 +1,6 @@
+openai>=1.40
+gTTS>=2.5
+pygame>=2.5
+sounddevice>=0.4.6
+numpy
+python-dotenv
