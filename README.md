@@ -1,10 +1,10 @@
-# Taxadvisor AI – Sri Lankan Tax Voice Assistant (Raspberry Pi + OpenAI)
+# Taxadvisor AI – Sri Lankan Tax Voice Assistant (Raspberry Pi + Gemini)
 
 An Alexa-style smart speaker. Say **"Hey Tax Advisor, …"** and ask about Sri Lankan tax.
 It answers out loud in the language you spoke: **English, Sinhala or Tamil**. It refuses all other topics.
 
 ```
-mic → voice detection → OpenAI speech-to-text → wake word → OpenAI chat (streamed)
+mic → voice detection → Gemini speech-to-text → wake word → Gemini chat (streamed)
     → sentence-by-sentence text-to-speech → speaker
 ```
 
@@ -60,7 +60,7 @@ GPIO22 ──► button ──► GND                      (push-to-talk, use in
 ```
 
 ## Software you need
-- An OpenAI API key with billing enabled – https://platform.openai.com/api-keys
+- A Gemini API key – https://aistudio.google.com/apikey
 - Raspberry Pi Imager – https://www.raspberrypi.com/software/ (you already have `imager_2.0.10.dmg`)
 
 ## 0. Prepare the Pi (first time only)
@@ -79,8 +79,8 @@ GPIO22 ──► button ──► GND                      (push-to-talk, use in
    Type `exit` to come back to your Mac.
 
 > ⚠️ **Security:** an API key was pasted in plain chat while this was built. Treat it as leaked:
-> go to the OpenAI dashboard, **revoke it and create a new one**. Put the new key only in `.env` on the Pi.
-> Also set a monthly spending limit in the OpenAI dashboard.
+> go to the Google AI Studio dashboard, **revoke it and create a new one**. Put the new key only in `.env` on the Pi.
+> Also set a monthly spending limit in the Google AI Studio dashboard.
 
 ## 1. Copy the folder from your Mac to the Pi
 Open **Terminal** on your Mac (not on the Pi) and run:

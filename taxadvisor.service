@@ -4,6 +4,7 @@ After=network-online.target sound.target
 Wants=network-online.target
 
 [Service]
+TimeoutStopSec=5
 User=__USER__
 WorkingDirectory=__DIR__
 ExecStart=__DIR__/venv/bin/python __DIR__/assistant.py

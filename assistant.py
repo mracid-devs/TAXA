@@ -2,16 +2,18 @@
 """
 Taxadvisor AI - Sri Lankan tax voice assistant (Alexa-style) for Raspberry Pi.
 
-Flow:  mic -> voice detection -> OpenAI speech-to-text -> wake word check
-       -> OpenAI chat (streamed) -> sentence-by-sentence text-to-speech -> speaker
+Flow:  mic -> voice detection -> Gemini speech-to-text -> wake word check
+       -> Gemini chat (streamed) -> sentence-by-sentence text-to-speech -> speaker
 
 Languages: English, Sinhala, Tamil.  Topic: Sri Lankan tax only (enforced by prompt.txt).
 """
 import argparse
+import base64
 import io
 import os
 import queue
 import re
+import signal
 import sys
 import threading
 import time
@@ -21,21 +23,29 @@ from pathlib import Path
 os.environ["PYGAME_HIDE_SUPPORT_PROMPT"] = "1"
 
 import numpy as np
+import requests
 import sounddevice as sd
 from dotenv import load_dotenv
 from gtts import gTTS
-from openai import OpenAI
+from google import genai
+from google.genai import types
 from pygame import mixer
 
 BASE = Path(__file__).parent
 load_dotenv(BASE / ".env")
 
 # ---------------------------------------------------------------- settings
-API_KEY = os.getenv("OPENAI_API_KEY", "").strip()
-CHAT_MODEL = os.getenv("CHAT_MODEL", "gpt-4o-mini")
-STT_MODEL = os.getenv("STT_MODEL", "gpt-4o-mini-transcribe")
-TTS_MODEL = os.getenv("TTS_MODEL", "gpt-4o-mini-tts")
-TTS_VOICE = os.getenv("TTS_VOICE", "alloy")
+API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+CHAT_MODEL = os.getenv("CHAT_MODEL", "gemini-3.5-flash-lite")
+STT_MODEL = os.getenv("STT_MODEL", "gemini-3.5-flash-lite")
+# Tried in order when the primary model is overloaded (503/429/timeout) or unavailable (404).
+MODEL_FALLBACKS = [m.strip() for m in os.getenv(
+    "MODEL_FALLBACKS", "gemini-3-flash-preview,gemini-3.1-flash-lite,gemini-3.5-flash").split(",") if m.strip()]
+STT_LANGUAGE = os.getenv("STT_LANGUAGE", "en").strip()   # "" = auto-detect
+TTS_MODEL = os.getenv("TTS_MODEL", "gemini-3.1-flash-tts-preview")
+TTS_MODELS = [TTS_MODEL] + [m.strip() for m in os.getenv(
+    "TTS_FALLBACKS", "gemini-2.5-flash-preview-tts,gemini-3.8-flash-lite-tts,gemini-3.8-flash-tts").split(",") if m.strip()]
+TTS_VOICE = os.getenv("TTS_VOICE", "Kore")
 FOLLOWUP_SECONDS = float(os.getenv("FOLLOWUP_SECONDS", "8"))
 MIN_THRESHOLD = float(os.getenv("MIN_THRESHOLD", "500"))
 SILENCE_SECONDS = float(os.getenv("SILENCE_SECONDS", "1.0"))
@@ -77,8 +87,8 @@ def make_beep(freq=880, ms=120):
     return mixer.Sound(buffer=np.column_stack([wave_, wave_]).tobytes())
 
 
-def play_mp3(data: bytes):
-    mixer.music.load(io.BytesIO(data), "mp3")
+def play_audio(data: bytes):
+    mixer.music.load(io.BytesIO(data), "wav" if data[:4] == b"RIFF" else "mp3")
     mixer.music.play()
     while mixer.music.get_busy():
         time.sleep(0.03)
@@ -96,15 +106,39 @@ def detect_lang(text: str) -> str:
     return "en"
 
 
+def gemini_tts(text: str, model: str) -> bytes:
+    """One Gemini TTS call over plain REST (the SDK's speech_config shape is rejected by current TTS models)."""
+    resp = requests.post(
+        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+        headers={"x-goog-api-key": API_KEY}, timeout=30,
+        json={"contents": [{"parts": [{"text": text}]}],
+              "generationConfig": {"responseModalities": ["AUDIO"], "speechConfig": {
+                  "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": TTS_VOICE}}}}})
+    resp.raise_for_status()
+    audio = base64.b64decode(resp.json()["candidates"][0]["content"]["parts"][0]["inlineData"]["data"])
+    if audio[:4] == b"RIFF":                         # already a WAV file
+        return audio
+    out = io.BytesIO()                               # raw 24 kHz 16-bit mono PCM -> wrap as WAV
+    with wave.open(out, "wb") as w:
+        w.setnchannels(1); w.setsampwidth(2); w.setframerate(24000)
+        w.writeframes(audio)
+    return out.getvalue()
+
+
 def synthesize(text: str) -> bytes:
-    """English -> OpenAI voice. Sinhala/Tamil -> Google TTS (clearer for these languages)."""
+    """All languages -> Gemini voice, trying each TTS model in turn.
+    Sinhala is Gemini-only (no Google Translate TTS). English/Tamil may fall back to gTTS."""
     lang = detect_lang(text)
-    if lang == "en":
+    err = None
+    for m in dict.fromkeys(TTS_MODELS):              # de-duplicated, order kept
         try:
-            return client.audio.speech.create(
-                model=TTS_MODEL, voice=TTS_VOICE, input=text, response_format="mp3").content
+            return gemini_tts(text, m)
         except Exception as e:
-            print(f"[tts] OpenAI TTS failed ({e}), falling back to gTTS")
+            err = e
+            print(f"[tts] {m} failed: {str(e)[:120]}")
+    if lang == "si":
+        raise RuntimeError(f"Gemini TTS unavailable for Sinhala: {err}")
+    print("[tts] falling back to gTTS")
     buf = io.BytesIO()
     gTTS(text=text, lang=lang).write_to_fp(buf)
     return buf.getvalue()
@@ -142,11 +176,30 @@ class Speaker:
         while True:
             data = self.audio_q.get()
             try:
-                play_mp3(data)
+                play_audio(data)
             except Exception as e:
                 print(f"[audio] playback failed: {e}")
             finally:
                 self.audio_q.task_done()
+
+
+def with_fallback(primary: str, call):
+    """Run call(model) on the primary model, then on each fallback until one succeeds."""
+    err = None
+    for m in [primary] + [f for f in MODEL_FALLBACKS if f != primary] + [primary]:   # primary gets a 2nd chance
+        try:
+            return call(m)
+        except Exception as e:
+            err = e
+            print(f"[gemini] {m} failed: {str(e)[:120]}")
+    raise err
+
+
+def _no_thinking(model: str) -> dict:
+    """Disable 'thinking' on 2.5-flash models: lower latency, and it can't eat the output budget."""
+    if model.startswith("gemini-2.5-flash"):
+        return {"thinking_config": types.ThinkingConfig(thinking_budget=0)}
+    return {}
 
 
 # ---------------------------------------------------------------- audio in
@@ -213,13 +266,18 @@ def transcribe(audio: np.ndarray) -> str:
         w.setsampwidth(2)
         w.setframerate(RATE)
         w.writeframes(audio.tobytes())
-    buf.seek(0)
-    buf.name = "speech.wav"
-    r = client.audio.transcriptions.create(
-        model=STT_MODEL, file=buf,
-        prompt="Sri Lankan tax question. Hey Tax Advisor. PAYE, APIT, VAT, SSCL, TIN, "
-               "ටැක්ස්, බදු, வரி. English, Sinhala or Tamil.")
-    return r.text.strip()
+    lang_hint = ("The speaker is speaking English; write the transcript in English."
+                 if STT_LANGUAGE == "en" else
+                 "The speaker uses English, Sinhala or Tamil; write each language in its own script.")
+    wav_bytes = buf.getvalue()
+    contents = [types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
+                  "Transcribe this audio exactly as spoken. Context: a Sri Lankan tax question to a voice "
+                  "assistant called 'Hey Tax Advisor' (terms: PAYE, APIT, VAT, SSCL, TIN). " + lang_hint +
+                  " Output ONLY the transcript. If there is no clear speech, output nothing."]
+    r = with_fallback(STT_MODEL, lambda m: client.models.generate_content(
+        model=m, contents=contents,
+        config=types.GenerateContentConfig(temperature=0.0, **_no_thinking(m))))
+    return (r.text or "").strip()
 
 
 # ---------------------------------------------------------------- brain
@@ -251,16 +309,27 @@ SENTENCE_END = re.compile(r"(?<=[.!?।])\s+|\n+")
 def answer(question: str, speaker: Speaker):
     """Stream the model reply, handing each finished sentence to the speaker."""
     global history
-    messages = [{"role": "system", "content": SYSTEM_PROMPT}] + history + \
-               [{"role": "user", "content": question}]
+    contents = [types.Content(role="model" if m["role"] == "assistant" else "user",
+                              parts=[types.Part(text=m["content"])])
+                for m in history + [{"role": "user", "content": question}]]
     full, buf = "", ""
-    stream = client.chat.completions.create(
-        model=CHAT_MODEL, messages=messages, stream=True,
-        temperature=0.4, max_tokens=500)
-    for chunk in stream:
-        if not chunk.choices:
-            continue
-        delta = chunk.choices[0].delta.content or ""
+
+    def open_stream(m):
+        it = client.models.generate_content_stream(
+            model=m, contents=contents,
+            config=types.GenerateContentConfig(
+                system_instruction=SYSTEM_PROMPT, temperature=0.4, max_output_tokens=500,
+                **_no_thinking(m)))
+        first = next(it)                     # connection errors surface here, before any speech
+        return first, it
+
+    first, it = with_fallback(CHAT_MODEL, open_stream)
+
+    def chunks():
+        yield first
+        yield from it
+    for chunk in chunks():
+        delta = chunk.text or ""
         full += delta
         buf += delta.replace("*", "").replace("#", "")
         parts = SENTENCE_END.split(buf)
@@ -289,10 +358,14 @@ def main():
         return
 
     if len(API_KEY) < 20:
-        sys.exit("OPENAI_API_KEY missing. Copy .env.example to .env and add your key.")
-    client = OpenAI(api_key=API_KEY, timeout=30, max_retries=2)
+        sys.exit("GEMINI_API_KEY missing. Copy .env.example to .env and add your key.")
+    client = genai.Client(api_key=API_KEY, http_options=types.HttpOptions(
+        api_version="v1beta", timeout=12000, retry_options=types.HttpRetryOptions(attempts=1)))
 
     init_audio()
+    # SDL (pygame) installs its own SIGTERM handler that swallows the signal, which made
+    # `systemctl stop/restart` hang until the 90 s kill. Re-install a real one after mixer init.
+    signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
     speaker = Speaker()
 
     if args.test_speaker:

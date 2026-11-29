@@ -11,7 +11,7 @@ python3 -m venv venv
 ./venv/bin/pip install --upgrade pip
 ./venv/bin/pip install -r requirements.txt
 
-[ -f .env ] || { cp .env.example .env; chmod 600 .env; echo ">> Edit .env and paste your OpenAI key: nano .env"; }
+[ -f .env ] || { cp .env.example .env; chmod 600 .env; echo ">> Edit .env and paste your Gemini key: nano .env"; }
 
 # systemd service so it starts on boot
 sed "s|__DIR__|$(pwd)|g; s|__USER__|$USER|g; s|__UID__|$(id -u)|g" taxadvisor.service | sudo tee /etc/systemd/system/taxadvisor.service >/dev/null
