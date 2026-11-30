@@ -14,6 +14,7 @@ import os
 import queue
 import re
 import signal
+import socket
 import sys
 import threading
 import time
@@ -41,18 +42,27 @@ STT_MODEL = os.getenv("STT_MODEL", "gemini-3.5-flash-lite")
 # Tried in order when the primary model is overloaded (503/429/timeout) or unavailable (404).
 MODEL_FALLBACKS = [m.strip() for m in os.getenv(
     "MODEL_FALLBACKS", "gemini-3-flash-preview,gemini-3.1-flash-lite,gemini-3.5-flash").split(",") if m.strip()]
-STT_LANGUAGE = os.getenv("STT_LANGUAGE", "en").strip()   # "" = auto-detect
+STT_LANGUAGE = os.getenv("STT_LANGUAGE", "").strip()     # "" = auto-detect (English/Sinhala/Tamil); "en" forces English
 TTS_MODEL = os.getenv("TTS_MODEL", "gemini-3.1-flash-tts-preview")
 TTS_MODELS = [TTS_MODEL] + [m.strip() for m in os.getenv(
     "TTS_FALLBACKS", "gemini-2.5-flash-preview-tts,gemini-3.8-flash-lite-tts,gemini-3.8-flash-tts").split(",") if m.strip()]
 TTS_VOICE = os.getenv("TTS_VOICE", "Kore")
+STORY_VOICE = os.getenv("STORY_VOICE", "Aoede")          # Ram Iswara story persona (prompt rule 12)
+STORY_STYLE = ("Whisper softly and slowly, in a hushed, suspenseful, cinematic true-crime documentary "
+               "style, with theatrical pauses: ")
+STORY_MARKER = "[STORY]"
+STORY_TEMPERATURE = 0.8
 FOLLOWUP_SECONDS = float(os.getenv("FOLLOWUP_SECONDS", "8"))
 MIN_THRESHOLD = float(os.getenv("MIN_THRESHOLD", "500"))
 SILENCE_SECONDS = float(os.getenv("SILENCE_SECONDS", "1.0"))
 INPUT_DEVICE = os.getenv("INPUT_DEVICE")
 INPUT_DEVICE = int(INPUT_DEVICE) if INPUT_DEVICE not in (None, "") else None
 WAKE_WORDS = [w.strip().lower() for w in os.getenv(
-    "WAKE_WORDS", "hey tax advisor,tax advisor,taxadvisor,tax adviser").split(",") if w.strip()]
+    "WAKE_WORDS", "hey tax advisor,tax advisor,taxadvisor,tax adviser,"
+                  "ටැක්ස් ඇඩ්වයිසර්,ටැක්ස් අඩ්වයිසර්,ටැක්ස් ඇඩ්වයිසර,டாக்ஸ் அட்வைசர்").split(",") if w.strip()]
+RESPONSE_DEADLINE_SECONDS = float(os.getenv("RESPONSE_DEADLINE_SECONDS", "30"))   # whole turn: STT + chat
+PER_ATTEMPT_SECONDS = float(os.getenv("PER_ATTEMPT_SECONDS", "12"))               # one model try
+CACHE_DIR = BASE / "cache"
 MAX_HISTORY_TURNS = 8
 
 RATE = 16000
@@ -60,16 +70,30 @@ BLOCK = 480                      # 30 ms
 MAX_UTTERANCE_SECONDS = 15
 MIN_UTTERANCE_SECONDS = 0.4
 
-STOP_WORDS = ["stop", "cancel", "goodbye", "good bye", "that's all", "thank you", "thanks",
+STOP_WORDS = ["stop", "cancel", "goodbye", "good bye", "bye", "bye bye", "that's all", "thank you", "thanks",
               "නවත්වන්න", "ස්තූතියි", "ස්තුතියි", "நிறுத்து", "நன்றி"]
 
 SYSTEM_PROMPT = (BASE / "prompt.txt").read_text(encoding="utf-8")
 
-GREETING = {
-    "en": "Yes, how can I help with Sri Lankan tax?",
+# Fixed phrases, pre-recorded to CACHE_DIR so they still play when the internet is down.
+PHRASES = {
+    "ready": {
+        "en": "Taxadvisor AI is ready. Say, Hey Tax Advisor.",
+        "si": "ටැක්ස් ඇඩ්වයිසර් සූදානම්. හේයි ටැක්ස් ඇඩ්වයිසර් කියා කතා කරන්න.",
+        "ta": "டாக்ஸ் அட்வைசர் தயாராக உள்ளது. ஹே டாக்ஸ் அட்வைசர் என்று சொல்லுங்கள்."},
+    "greeting": {
+        "en": "Yes, how can I help with Sri Lankan tax?",
+        "si": "ඔව්, ශ්‍රී ලංකාවේ බදු ගැන මම ඔබට උදව් කරන්නේ කෙසේද?",
+        "ta": "சொல்லுங்கள், இலங்கை வரி பற்றி நான் எப்படி உதவலாம்?"},
+    "error": {
+        "en": "Sorry, I am having trouble right now. Please try again.",
+        "si": "සමාවෙන්න, මට දැන් ගැටලුවක් තිබේ. කරුණාකර නැවත උත්සාහ කරන්න.",
+        "ta": "மன்னிக்கவும், இப்போது சிக்கல் உள்ளது. மீண்டும் முயற்சிக்கவும்."},
+    "offline": {
+        "en": "Sorry, I cannot reach the internet right now. Please check the connection and try again.",
+        "si": "සමාවෙන්න, මට දැන් අන්තර්ජාලයට සම්බන්ධ විය නොහැක. සම්බන්ධතාව පරීක්ෂා කර නැවත උත්සාහ කරන්න.",
+        "ta": "மன்னிக்கவும், இப்போது இணையத்தை அணுக முடியவில்லை. இணைப்பைச் சரிபார்த்து மீண்டும் முயற்சிக்கவும்."},
 }
-ERROR_MSG = "Sorry, I am having trouble right now. Please try again."
-OTHER_LANG_MSG = "Please speak to me in English, Sinhala or Tamil."
 
 client = None
 history = []                     # [{"role":..., "content":...}]
@@ -81,9 +105,9 @@ def init_audio():
     mixer.init()
 
 
-def make_beep(freq=880, ms=120):
+def make_beep(freq=880, ms=120, vol=0.35):
     t = np.linspace(0, ms / 1000, int(44100 * ms / 1000), endpoint=False)
-    wave_ = (np.sin(2 * np.pi * freq * t) * 0.35 * 32767).astype(np.int16)
+    wave_ = (np.sin(2 * np.pi * freq * t) * vol * 32767).astype(np.int16)
     return mixer.Sound(buffer=np.column_stack([wave_, wave_]).tobytes())
 
 
@@ -106,14 +130,14 @@ def detect_lang(text: str) -> str:
     return "en"
 
 
-def gemini_tts(text: str, model: str) -> bytes:
+def gemini_tts(text: str, model: str, voice: str = None) -> bytes:
     """One Gemini TTS call over plain REST (the SDK's speech_config shape is rejected by current TTS models)."""
     resp = requests.post(
         f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
         headers={"x-goog-api-key": API_KEY}, timeout=30,
         json={"contents": [{"parts": [{"text": text}]}],
               "generationConfig": {"responseModalities": ["AUDIO"], "speechConfig": {
-                  "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": TTS_VOICE}}}}})
+                  "voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice or TTS_VOICE}}}}})
     resp.raise_for_status()
     audio = base64.b64decode(resp.json()["candidates"][0]["content"]["parts"][0]["inlineData"]["data"])
     if audio[:4] == b"RIFF":                         # already a WAV file
@@ -125,23 +149,114 @@ def gemini_tts(text: str, model: str) -> bytes:
     return out.getvalue()
 
 
-def synthesize(text: str) -> bytes:
+def synthesize(text: str, story: bool = False, allow_gtts: bool = True) -> bytes:
     """All languages -> Gemini voice, trying each TTS model in turn.
     Sinhala is Gemini-only (no Google Translate TTS). English/Tamil may fall back to gTTS."""
     lang = detect_lang(text)
     err = None
     for m in dict.fromkeys(TTS_MODELS):              # de-duplicated, order kept
         try:
-            return gemini_tts(text, m)
+            return gemini_tts(STORY_STYLE + text if story else text, m, STORY_VOICE if story else None)
         except Exception as e:
             err = e
             print(f"[tts] {m} failed: {str(e)[:120]}")
-    if lang == "si":
-        raise RuntimeError(f"Gemini TTS unavailable for Sinhala: {err}")
+    if lang == "si" or not allow_gtts:
+        raise RuntimeError(f"Gemini TTS unavailable: {err}")
     print("[tts] falling back to gTTS")
     buf = io.BytesIO()
     gTTS(text=text, lang=lang).write_to_fp(buf)
     return buf.getvalue()
+
+
+def online() -> bool:
+    """Quick check that we can reach Google's API host (DNS + TCP)."""
+    try:
+        socket.create_connection(("generativelanguage.googleapis.com", 443), timeout=3).close()
+        return True
+    except OSError:
+        return False
+
+
+alert_sounds = []                # set in main(): played when a spoken message is impossible
+
+
+def alert():
+    for snd in alert_sounds:
+        snd.play()
+        time.sleep(snd.get_length() + 0.05)
+
+
+def phrase_path(key: str, lang: str) -> Path:
+    return CACHE_DIR / f"{key}_{lang}_{TTS_VOICE}.audio"
+
+
+def store_phrase(key: str, lang: str, data: bytes):
+    CACHE_DIR.mkdir(exist_ok=True)
+    tmp = phrase_path(key, lang).with_suffix(".tmp")
+    tmp.write_bytes(data)
+    tmp.replace(phrase_path(key, lang))
+
+
+def warm_cache():
+    """Background: record any missing fixed phrase (retries until the network allows it)."""
+    while True:
+        missing = [(k, l) for k in PHRASES for l in PHRASES[k] if not phrase_path(k, l).exists()]
+        if not missing:
+            print("[cache] all fixed phrases recorded")
+            return
+        if online():
+            for k, l in missing:
+                try:                                   # Gemini voice only, so the cached voice is consistent
+                    store_phrase(k, l, synthesize(PHRASES[k][l], allow_gtts=False))
+                except Exception as e:
+                    print(f"[cache] {k}/{l} not recorded yet: {str(e)[:80]}")
+                time.sleep(3)
+        time.sleep(60)
+
+
+def speak_phrase(speaker, key: str, lang: str = "en", allow_synth: bool = True):
+    """Play a fixed phrase from the local cache; never blocks on the network for error messages."""
+    lang = lang if lang in PHRASES[key] else "en"
+    text, path = PHRASES[key][lang], phrase_path(key, lang)
+    if path.exists():
+        speaker.say(text, audio=path.read_bytes())
+        return
+    if allow_synth and online():
+        try:
+            data = synthesize(text, allow_gtts=(lang != "si"))
+            store_phrase(key, lang, data) if data[:4] == b"RIFF" else None
+            speaker.say(text, audio=data)
+            return
+        except Exception as e:
+            print(f"[phrase] {key}/{lang}: {str(e)[:80]}")
+    print(f"[phrase] '{key}/{lang}' unavailable offline; playing alert tone")
+    alert()
+
+
+class Thinking:
+    """Soft repeating tick while a reply is being prepared, so the user knows it is working."""
+
+    def __init__(self, tick):
+        self.tick, self.stop_ev = tick, threading.Event()
+        self.thread = None
+
+    def start(self):
+        if self.thread and self.thread.is_alive() and not self.stop_ev.is_set():
+            return
+        self.stop_ev = threading.Event()
+        ev = self.stop_ev
+
+        def run():
+            if ev.wait(1.2):                 # quick answers need no sound
+                return
+            while not ev.is_set():
+                self.tick.play()
+                ev.wait(2.0)
+        self.thread = threading.Thread(target=run, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        self.stop_ev.set()
 
 
 class Speaker:
@@ -153,10 +268,10 @@ class Speaker:
         threading.Thread(target=self._synth_loop, daemon=True).start()
         threading.Thread(target=self._play_loop, daemon=True).start()
 
-    def say(self, text):
+    def say(self, text, story=False, audio=None):
         text = text.strip()
         if text:
-            self.text_q.put(text)
+            self.text_q.put((text, story, audio))
 
     def wait(self):
         self.text_q.join()
@@ -164,9 +279,9 @@ class Speaker:
 
     def _synth_loop(self):
         while True:
-            text = self.text_q.get()
+            text, story, audio = self.text_q.get()
             try:
-                self.audio_q.put(synthesize(text))
+                self.audio_q.put(audio if audio else synthesize(text, story))
             except Exception as e:
                 print(f"[tts] failed: {e}")
             finally:
@@ -183,16 +298,24 @@ class Speaker:
                 self.audio_q.task_done()
 
 
+_deadline = 0.0                  # absolute time by which the current turn (STT + chat) must have a model reply
+
+
 def with_fallback(primary: str, call):
-    """Run call(model) on the primary model, then on each fallback until one succeeds."""
+    """call(model, timeout_ms) on the primary model, then each fallback, until one succeeds
+    or the turn's overall deadline runs out."""
     err = None
     for m in [primary] + [f for f in MODEL_FALLBACKS if f != primary] + [primary]:   # primary gets a 2nd chance
+        remaining = (_deadline - time.time()) if _deadline else PER_ATTEMPT_SECONDS
+        if remaining < 1.5:
+            print("[gemini] response deadline reached")
+            break
         try:
-            return call(m)
+            return call(m, int(min(PER_ATTEMPT_SECONDS, remaining) * 1000))
         except Exception as e:
             err = e
             print(f"[gemini] {m} failed: {str(e)[:120]}")
-    raise err
+    raise err or TimeoutError("response deadline exceeded")
 
 
 def _no_thinking(model: str) -> dict:
@@ -274,9 +397,10 @@ def transcribe(audio: np.ndarray) -> str:
                   "Transcribe this audio exactly as spoken. Context: a Sri Lankan tax question to a voice "
                   "assistant called 'Hey Tax Advisor' (terms: PAYE, APIT, VAT, SSCL, TIN). " + lang_hint +
                   " Output ONLY the transcript. If there is no clear speech, output nothing."]
-    r = with_fallback(STT_MODEL, lambda m: client.models.generate_content(
+    r = with_fallback(STT_MODEL, lambda m, ms: client.models.generate_content(
         model=m, contents=contents,
-        config=types.GenerateContentConfig(temperature=0.0, **_no_thinking(m))))
+        config=types.GenerateContentConfig(temperature=0.0, http_options=types.HttpOptions(timeout=ms),
+                                           **_no_thinking(m))))
     return (r.text or "").strip()
 
 
@@ -297,29 +421,36 @@ def is_stop(text: str) -> bool:
     return any(low == s or low.startswith(s + " ") for s in STOP_WORDS) and len(low.split()) <= 4
 
 
-def hallucination(text: str) -> bool:
-    """Whisper-style models invent text on near-silence; ignore those."""
+def hallucination(text: str, in_session: bool = False) -> bool:
+    """Speech models invent text on near-silence; ignore those. 'thank you' / 'bye' are only
+    discarded when no conversation is active - inside one they are real goodbyes (see is_stop)."""
     low = text.lower().strip(" .!")
-    return len(low) < 3 or low in {"you", "thank you", "thanks for watching", "bye"}
+    junk = {"you", "thanks for watching"}
+    if not in_session:
+        junk |= {"thank you", "thanks", "bye"}
+    return len(low) < 3 or low in junk
 
 
-SENTENCE_END = re.compile(r"(?<=[.!?।])\s+|\n+")
+# do not split after abbreviations such as "Rs. 15,275" or "Mrs. Ram Iswara"
+SENTENCE_END = re.compile(r"(?<!Rs\.)(?<!Mr\.)(?<!Mrs\.)(?<!St\.)(?<!Dr\.)(?<=[.!?।])\s+|\n+")
 
 
-def answer(question: str, speaker: Speaker):
+def answer(question: str, speaker: Speaker, on_speech=None):
     """Stream the model reply, handing each finished sentence to the speaker."""
     global history
     contents = [types.Content(role="model" if m["role"] == "assistant" else "user",
                               parts=[types.Part(text=m["content"])])
                 for m in history + [{"role": "user", "content": question}]]
-    full, buf = "", ""
+    # The assistant just offered the Ram Iswara story -> expressive 0.8 temperature for the telling.
+    offered_story = bool(history) and "whole story" in history[-1]["content"].lower()
+    temperature = STORY_TEMPERATURE if offered_story else 0.4
 
-    def open_stream(m):
+    def open_stream(m, ms):
         it = client.models.generate_content_stream(
             model=m, contents=contents,
             config=types.GenerateContentConfig(
-                system_instruction=SYSTEM_PROMPT, temperature=0.4, max_output_tokens=500,
-                **_no_thinking(m)))
+                system_instruction=SYSTEM_PROMPT, temperature=temperature, max_output_tokens=1500,
+                http_options=types.HttpOptions(timeout=ms), **_no_thinking(m)))
         first = next(it)                     # connection errors surface here, before any speech
         return first, it
 
@@ -328,20 +459,47 @@ def answer(question: str, speaker: Speaker):
     def chunks():
         yield first
         yield from it
+
+    full, buf, raw = "", "", ""
+    story, decided = False, False
+
+    fired = False
+
+    def speak(sent):
+        nonlocal fired
+        if on_speech and not fired:
+            fired = True
+            on_speech()                       # first sentence ready -> stop the "thinking" tick
+        speaker.say(sent, story)
+
+    def emit(text):
+        nonlocal buf
+        buf += text.replace("*", "").replace("#", "")
+        parts = SENTENCE_END.split(buf)
+        for sent in parts[:-1]:
+            print(sent)
+            speak(sent)
+        buf = parts[-1]
+
     for chunk in chunks():
         delta = chunk.text or ""
+        if not decided:                       # wait for enough text to see a leading [STORY] marker
+            raw += delta
+            if len(raw.lstrip()) < len(STORY_MARKER):
+                continue
+            decided = True
+            story = raw.lstrip().startswith(STORY_MARKER)
+            delta = raw.lstrip()[len(STORY_MARKER):] if story else raw
         full += delta
-        buf += delta.replace("*", "").replace("#", "")
-        parts = SENTENCE_END.split(buf)
-        for s in parts[:-1]:
-            print(s)
-            speaker.say(s)
-        buf = parts[-1]
+        emit(delta)
+    if not decided:                           # very short reply, never reached marker length
+        full = raw
+        emit(raw)
     if buf.strip():
         print(buf)
-        speaker.say(buf)
+        speak(buf)
     history += [{"role": "user", "content": question},
-                {"role": "assistant", "content": full}]
+                {"role": "assistant", "content": full.strip()}]
     history = history[-MAX_HISTORY_TURNS * 2:]
 
 
@@ -367,6 +525,7 @@ def main():
     # `systemctl stop/restart` hang until the 90 s kill. Re-install a real one after mixer init.
     signal.signal(signal.SIGTERM, lambda *_: os._exit(0))
     speaker = Speaker()
+    alert_sounds[:] = [make_beep(440, 220), make_beep(330, 320)]
 
     if args.test_speaker:
         for t in ["Hello, this is Taxadvisor AI.", "ආයුබෝවන්, මම ටැක්ස් ඇඩ්වයිසර්.",
@@ -376,42 +535,57 @@ def main():
         return
 
     beep_on, beep_off = make_beep(880), make_beep(520)
+    thinking = Thinking(make_beep(660, 70, 0.18))
+    threading.Thread(target=warm_cache, daemon=True).start()
     threshold = calibrate()
-    speaker.say("Taxadvisor AI is ready. Say, Hey Tax Advisor.")
+    speak_phrase(speaker, "ready", "en")
     speaker.wait()
     print(f"\nListening. Wake words: {', '.join(WAKE_WORDS)}\n")
 
+    global _deadline
     active_until = 0.0            # follow-up window: no wake word needed before this time
+    last_lang = "en"              # language of the last thing the user said (for fixed phrases)
     while True:
         try:
+            if active_until and time.time() >= active_until:
+                history.clear()                   # follow-up window closed: next person starts fresh
+                active_until = 0.0
             in_session = time.time() < active_until
             audio = listen(timeout=(active_until - time.time()) if in_session else None,
                            threshold=threshold)
             if audio is None or len(audio) == 0:
                 continue
 
+            _deadline = time.time() + RESPONSE_DEADLINE_SECONDS
+            if in_session:
+                thinking.start()                  # an answer is expected, no wake word needed
             text = transcribe(audio)
-            if hallucination(text):
+            if hallucination(text, in_session):
                 continue
             print(f"[heard] {text}")
+            last_lang = detect_lang(text)
 
             woke, rest = strip_wake(text)
             if not woke and not in_session:
-                continue                      # ignore chatter without wake word
+                continue                          # ignore chatter without wake word
 
             if is_stop(rest or text):
+                thinking.stop()
                 beep_off.play()
+                history.clear()
                 active_until = 0
                 continue
 
-            if len(rest) < 3:                 # only the wake word was said
+            if len(rest) < 3:                     # only the wake word was said
+                thinking.stop()
                 beep_on.play()
-                speaker.say(GREETING["en"])
+                speak_phrase(speaker, "greeting", last_lang)
                 speaker.wait()
                 active_until = time.time() + FOLLOWUP_SECONDS
                 continue
 
-            answer(rest, speaker)
+            thinking.start()
+            answer(rest, speaker, on_speech=thinking.stop)
             speaker.wait()
             active_until = time.time() + FOLLOWUP_SECONDS
 
@@ -420,12 +594,15 @@ def main():
             break
         except Exception as e:
             print(f"[error] {e}")
-            try:
-                speaker.say(ERROR_MSG)
+            thinking.stop()
+            try:                                  # never depends on the network: cached phrase or alert tone
+                speak_phrase(speaker, "offline" if not online() else "error", last_lang, allow_synth=False)
                 speaker.wait()
             except Exception:
                 pass
             time.sleep(2)
+        finally:
+            thinking.stop()
 
 
 if __name__ == "__main__":
