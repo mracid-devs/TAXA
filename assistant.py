@@ -112,6 +112,17 @@ def make_beep(freq=880, ms=120, vol=0.35):
     return mixer.Sound(buffer=np.column_stack([wave_, wave_]).tobytes())
 
 
+def make_chime(freqs=(523, 659, 784), note_ms=110, vol=0.35):
+    """Short rising three-note chime (C5-E5-G5), generated in code: signals 'I am listening now'."""
+    parts = []
+    for f in freqs:
+        t = np.linspace(0, note_ms / 1000, int(44100 * note_ms / 1000), endpoint=False)
+        env = np.minimum(1, np.minimum(t, note_ms / 1000 - t) / 0.015)      # 15 ms fade in/out, no clicks
+        parts.append(np.sin(2 * np.pi * f * t) * env)
+    mono = (np.concatenate(parts) * vol * 32767).astype(np.int16)
+    return mixer.Sound(buffer=np.column_stack([mono, mono]).tobytes())
+
+
 def play_audio(data: bytes):
     mixer.music.load(io.BytesIO(data), "wav" if data[:4] == b"RIFF" else "mp3")
     mixer.music.play()
@@ -536,11 +547,17 @@ def main():
         return
 
     beep_on, beep_off = make_beep(880), make_beep(520)
+    chime = make_chime()
+
+    def listening_chime():                    # blocks until finished so the mic never hears it
+        chime.play()
+        time.sleep(chime.get_length() + 0.05)
     thinking = Thinking(make_beep(660, 70, 0.18))
     threading.Thread(target=warm_cache, daemon=True).start()
     threshold = calibrate()
     speak_phrase(speaker, "ready", "en")
     speaker.wait()
+    listening_chime()
     print(f"\nListening. Wake words: {', '.join(WAKE_WORDS)}\n")
 
     global _deadline
@@ -582,12 +599,14 @@ def main():
                 beep_on.play()
                 speak_phrase(speaker, "greeting", last_lang)
                 speaker.wait()
+                listening_chime()
                 active_until = time.time() + FOLLOWUP_SECONDS
                 continue
 
             thinking.start()
             answer(rest, speaker, on_speech=thinking.stop)
             speaker.wait()
+            listening_chime()
             active_until = time.time() + FOLLOWUP_SECONDS
 
         except KeyboardInterrupt:
