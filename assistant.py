@@ -58,6 +58,7 @@ STORY_TEMPERATURE = 0.8
 LIVE = os.getenv("LIVE", "0").strip().lower() in ("1", "true", "yes", "on")
 LIVE_MODEL = os.getenv("LIVE_MODEL", "gemini-3.8-live")
 LIVE_VOICE = os.getenv("LIVE_VOICE", os.getenv("TTS_VOICE", "Kore"))
+LIVE_ALWAYS = os.getenv("LIVE_ALWAYS", "1").strip().lower() in ("1", "true", "yes", "on")   # stay connected, no separate wake step
 LIVE_SILENCE_MS = int(os.getenv("LIVE_SILENCE_MS", "600"))   # how long you must pause before it answers
 FOLLOWUP_SECONDS = float(os.getenv("FOLLOWUP_SECONDS", "8"))
 MIN_THRESHOLD = float(os.getenv("MIN_THRESHOLD", "500"))
@@ -682,6 +683,152 @@ def run_live(first_text, player, chime_fn) -> bool:
     return st["spoke"]
 
 
+ALWAYS_RULES = """
+
+ALWAYS-LISTENING RULES (highest priority):
+You are connected continuously and hear everything said near the device. Reply ONLY when the speaker clearly
+addresses you ("Hey Tax Advisor", "Tax Advisor", or the Sinhala/Tamil equivalents) or is plainly continuing a
+conversation with you within about 10 seconds of your last answer. For background talk, TV, other people
+talking to each other, or noise, give NO response at all - stay completely silent and do not explain why.
+After the wake phrase, answer the question quickly and briefly."""
+
+_live_box = {"handle": None}      # session-resumption handle so a dropped connection keeps its context
+
+
+def _always_cfg():
+    return types.LiveConnectConfig(
+        response_modalities=["AUDIO"],
+        system_instruction=SYSTEM_PROMPT + ALWAYS_RULES,
+        speech_config=types.SpeechConfig(voice_config=types.VoiceConfig(
+            prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=LIVE_VOICE))),
+        input_audio_transcription=types.AudioTranscriptionConfig(),
+        output_audio_transcription=types.AudioTranscriptionConfig(),
+        realtime_input_config=types.RealtimeInputConfig(
+            automatic_activity_detection=types.AutomaticActivityDetection(silence_duration_ms=LIVE_SILENCE_MS)),
+        session_resumption=types.SessionResumptionConfig(handle=_live_box["handle"]),
+        context_window_compression=types.ContextWindowCompressionConfig(sliding_window=types.SlidingWindow()))
+
+
+async def _always_session(player, chime_fn, threshold, max_seconds=None):
+    """One connection of the always-on session. Returns when the server asks us to reconnect."""
+    global _live_client
+    if _live_client is None:
+        _live_client = genai.Client(api_key=API_KEY, http_options=types.HttpOptions(api_version="v1beta"))
+    loop = asyncio.get_running_loop()
+    mic_q = asyncio.Queue(maxsize=300)
+    st = {"open": False, "quiet": 0, "done": False}
+    pre = []
+    hang = max(4, int((LIVE_SILENCE_MS + 400) / 100))          # keep sending ~1 s of quiet after speech ends
+
+    def push(b):
+        try:
+            loop.call_soon_threadsafe(mic_q.put_nowait, b)
+        except Exception:
+            pass
+
+    def on_mic(indata, frames, t, status):                      # runs on the audio thread, 100 ms blocks
+        if st["done"]:
+            return
+        if player.gated():                                      # never stream our own voice
+            st["open"] = False; st["quiet"] = 0; pre.clear()
+            return
+        b = indata.tobytes()
+        level = float(np.sqrt(np.mean(indata.astype(np.float32) ** 2)))
+        if st["open"]:
+            push(b)
+            st["quiet"] = st["quiet"] + 1 if level < threshold * 0.7 else 0
+            if st["quiet"] >= hang:
+                st["open"] = False; pre.clear()
+        else:
+            pre.append(b); del pre[:-3]                         # 300 ms pre-roll so the first syllable survives
+            if level > threshold:
+                st["open"] = True; st["quiet"] = 0
+                for x in pre:
+                    push(x)
+                pre.clear()
+
+    async with _live_client.aio.live.connect(model=LIVE_MODEL, config=_always_cfg()) as sess:
+        print(f"[live] connected, always listening ({LIVE_MODEL})")
+        t_start = time.time()
+
+        async def sender():
+            with sd.InputStream(samplerate=RATE, channels=1, dtype="int16", blocksize=1600,
+                                device=INPUT_DEVICE, callback=on_mic):
+                while not st["done"]:
+                    try:
+                        chunk = await asyncio.wait_for(mic_q.get(), 0.2)
+                    except asyncio.TimeoutError:
+                        if max_seconds and time.time() - t_start > max_seconds:
+                            return
+                        continue
+                    await sess.send_realtime_input(audio=types.Blob(data=chunk, mime_type=f"audio/pcm;rate={RATE}"))
+
+        async def receiver():
+            heard = said = ""
+            first = True
+            while not st["done"]:
+                async for m in sess.receive():
+                    if m.go_away is not None:
+                        print("[live] server asked to reconnect")
+                        return
+                    u = m.session_resumption_update
+                    if u is not None and u.new_handle:
+                        _live_box["handle"] = u.new_handle
+                    sc = m.server_content
+                    if m.data:
+                        if first:
+                            first = False
+                            print("[live] speaking")
+                        player.add(m.data)
+                    if sc:
+                        if sc.input_transcription and sc.input_transcription.text:
+                            heard += sc.input_transcription.text
+                        if sc.output_transcription and sc.output_transcription.text:
+                            said += sc.output_transcription.text
+                        if sc.turn_complete:
+                            if heard.strip():
+                                print(f"[heard] {heard.strip()}")
+                            if said.strip():
+                                print(f"[live] {said.strip()}")
+                            spoke = not first
+                            heard = said = ""; first = True
+                            if spoke:
+                                while player.busy():
+                                    await asyncio.sleep(0.02)
+                                await loop.run_in_executor(None, chime_fn)     # "listening again"
+
+        tasks = [asyncio.create_task(sender()), asyncio.create_task(receiver())]
+        try:
+            done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            for d in done:
+                d.result()
+        finally:
+            st["done"] = True
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def run_live_always(player, chime_fn, threshold, max_seconds=None, once=False):
+    """Keep one Live session open forever; reconnect on any drop. Never returns unless once=True."""
+    fails = 0
+    while True:
+        began = time.time()
+        try:
+            asyncio.run(_always_session(player, chime_fn, threshold, max_seconds))
+            fails = 0
+        except KeyboardInterrupt:
+            raise
+        except Exception as e:
+            fails = 0 if time.time() - began > 30 else fails + 1       # a long-lived session that ends is normal
+            print(f"[live] connection lost: {str(e)[:120]} (retry {fails})")
+            if fails >= 3:
+                alert()                                                  # tone: cannot reach the service
+        if once:
+            return
+        time.sleep(min(30, 1 + 2 * fails))
+
+
 # ---------------------------------------------------------------- main loop
 def main():
     global client
@@ -729,6 +876,13 @@ def main():
     speaker.wait()
     listening_chime()
     print(f"\nListening. Wake words: {', '.join(WAKE_WORDS)}\n")
+
+    if LIVE and LIVE_ALWAYS:                  # always-on Live session: no separate wake-word step at all
+        try:
+            run_live_always(live_player, listening_chime, threshold)
+        except KeyboardInterrupt:
+            print("\nBye")
+        return
 
     global _deadline
     active_until = 0.0            # follow-up window: no wake word needed before this time
