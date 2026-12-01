@@ -933,14 +933,16 @@ def main():
     live_player = LivePlayer() if LIVE else None
     if LIVE:
         print(f"[live] mode ON, model {LIVE_MODEL}")
-    threading.Thread(target=warm_cache, daemon=True).start()
+    detector = make_wake_detector() if (LIVE and LIVE_ALWAYS) else None
+    if not detector:                          # spoken phrases / text-to-speech are not used by the always-on live mode
+        threading.Thread(target=warm_cache, daemon=True).start()
     threshold = calibrate()
-    speak_phrase(speaker, "ready", "en")
-    speaker.wait()
+    if not detector:
+        speak_phrase(speaker, "ready", "en")
+        speaker.wait()
     listening_chime()
     print(f"\nListening. Wake words: {', '.join(WAKE_WORDS)}\n")
 
-    detector = make_wake_detector() if (LIVE and LIVE_ALWAYS) else None
     if detector:                              # always-on Live session, offline wake word, no STT step at all
         try:
             run_live_always(live_player, listening_chime, threshold, detector, wake_fn=make_beep(660, 90, 0.25).play)
