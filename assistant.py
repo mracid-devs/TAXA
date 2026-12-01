@@ -8,6 +8,7 @@ Flow:  mic -> voice detection -> Gemini speech-to-text -> wake word check
 Languages: English, Sinhala, Tamil.  Topic: Sri Lankan tax only (enforced by prompt.txt).
 """
 import argparse
+import asyncio
 import base64
 import io
 import os
@@ -52,6 +53,12 @@ STORY_STYLE = ("Whisper softly and slowly, in a hushed, suspenseful, cinematic t
                "style, with theatrical pauses: ")
 STORY_MARKER = "[STORY]"
 STORY_TEMPERATURE = 0.8
+# Live API mode: after the wake word, talk to Gemini over one streaming audio session (answers start
+# in about half a second) instead of the speech-to-text -> chat -> text-to-speech chain.
+LIVE = os.getenv("LIVE", "0").strip().lower() in ("1", "true", "yes", "on")
+LIVE_MODEL = os.getenv("LIVE_MODEL", "gemini-3.8-live")
+LIVE_VOICE = os.getenv("LIVE_VOICE", os.getenv("TTS_VOICE", "Kore"))
+LIVE_SILENCE_MS = int(os.getenv("LIVE_SILENCE_MS", "600"))   # how long you must pause before it answers
 FOLLOWUP_SECONDS = float(os.getenv("FOLLOWUP_SECONDS", "8"))
 MIN_THRESHOLD = float(os.getenv("MIN_THRESHOLD", "500"))
 MAX_THRESHOLD = float(os.getenv("MAX_THRESHOLD", "1200"))   # calibration can never set the trigger higher than this
@@ -515,6 +522,166 @@ def answer(question: str, speaker: Speaker, on_speech=None):
     history = history[-MAX_HISTORY_TURNS * 2:]
 
 
+# ---------------------------------------------------------------- live mode (Gemini Live API)
+def _to_out(pcm24: bytes):
+    """24 kHz mono 16-bit PCM from the Live API -> 44.1 kHz stereo pygame Sound."""
+    x = np.frombuffer(pcm24, dtype=np.int16).astype(np.float32)
+    if len(x) < 2:
+        return None
+    n = int(len(x) * 44100 / 24000)
+    y = np.interp(np.linspace(0, len(x) - 1, n), np.arange(len(x)), x).astype(np.int16)
+    return mixer.Sound(buffer=np.column_stack([y, y]).tobytes())
+
+
+class LivePlayer:
+    """Plays streamed audio chunks back-to-back as they arrive."""
+
+    def __init__(self):
+        self.q = queue.Queue()
+        self.ch = mixer.Channel(1)
+        self.inflight = 0
+        self.last_busy = 0.0
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def add(self, pcm: bytes):
+        snd = _to_out(pcm)
+        if snd is not None:
+            self.inflight += 1
+            self.q.put(snd)
+
+    def _run(self):
+        while True:
+            snd = self.q.get()
+            while self.ch.get_queue() is not None:
+                time.sleep(0.003)
+            self.ch.queue(snd) if self.ch.get_busy() else self.ch.play(snd)
+            self.inflight -= 1
+
+    def busy(self) -> bool:
+        b = self.inflight > 0 or self.ch.get_busy()
+        if b:
+            self.last_busy = time.time()
+        return b
+
+    def gated(self) -> bool:
+        """True while the speaker is (or just was) making sound - the mic must not hear it."""
+        return self.busy() or time.time() - self.last_busy < 0.4
+
+
+_live_client = None
+
+
+def run_live(first_text, player, chime_fn) -> bool:
+    """One spoken conversation over the Live API. first_text is sent immediately (the part of the wake
+    sentence after 'Hey Tax Advisor'); otherwise the mic is streamed. Ends after FOLLOWUP_SECONDS of
+    quiet. Returns True if the assistant spoke (so the caller must not answer again)."""
+    global _live_client
+    st = {"spoke": False, "done": False, "last": time.time(), "t0": None}
+
+    async def session_main():
+        global _live_client
+        if _live_client is None:
+            _live_client = genai.Client(api_key=API_KEY, http_options=types.HttpOptions(api_version="v1beta"))
+        cfg = types.LiveConnectConfig(
+            response_modalities=["AUDIO"],
+            system_instruction=SYSTEM_PROMPT,
+            speech_config=types.SpeechConfig(voice_config=types.VoiceConfig(
+                prebuilt_voice_config=types.PrebuiltVoiceConfig(voice_name=LIVE_VOICE))),
+            input_audio_transcription=types.AudioTranscriptionConfig(),
+            output_audio_transcription=types.AudioTranscriptionConfig(),
+            realtime_input_config=types.RealtimeInputConfig(
+                automatic_activity_detection=types.AutomaticActivityDetection(silence_duration_ms=LIVE_SILENCE_MS)))
+        loop = asyncio.get_running_loop()
+        mic_q = asyncio.Queue(maxsize=200)
+
+        def on_mic(indata, frames, t, status):
+            if st["done"] or player.gated():
+                return                                  # never stream our own voice back
+            try:
+                loop.call_soon_threadsafe(mic_q.put_nowait, indata.tobytes())
+            except Exception:
+                pass
+
+        async with _live_client.aio.live.connect(model=LIVE_MODEL, config=cfg) as sess:
+            print(f"[live] connected ({LIVE_MODEL})")
+            if first_text:
+                st["t0"] = time.time()
+                await sess.send_realtime_input(text=first_text)
+                st["last"] = time.time()
+
+            async def sender():
+                with sd.InputStream(samplerate=RATE, channels=1, dtype="int16", blocksize=1600,
+                                    device=INPUT_DEVICE, callback=on_mic):
+                    while not st["done"]:
+                        try:
+                            chunk = await asyncio.wait_for(mic_q.get(), 0.2)
+                        except asyncio.TimeoutError:
+                            continue
+                        await sess.send_realtime_input(
+                            audio=types.Blob(data=chunk, mime_type=f"audio/pcm;rate={RATE}"))
+
+            async def receiver():
+                heard = said = ""
+                while not st["done"]:
+                    async for m in sess.receive():
+                        sc = m.server_content
+                        if m.data:
+                            if not st["spoke"]:
+                                st["spoke"] = True
+                                if st["t0"]:
+                                    print(f"[live] first audio after {time.time() - st['t0']:.2f}s")
+                            player.add(m.data)
+                            st["last"] = time.time()
+                        if sc:
+                            if sc.input_transcription and sc.input_transcription.text:
+                                heard += sc.input_transcription.text
+                                st["last"] = time.time()
+                            if sc.output_transcription and sc.output_transcription.text:
+                                said += sc.output_transcription.text
+                            if sc.turn_complete:
+                                if heard.strip():
+                                    print(f"[heard] {heard.strip()}")
+                                print(f"[live] {said.strip()}")
+                                stop = bool(heard.strip()) and is_stop(heard.strip())
+                                heard = said = ""
+                                st["t0"] = None
+                                while player.busy():
+                                    await asyncio.sleep(0.02)
+                                if stop:
+                                    st["done"] = True
+                                    return
+                                await loop.run_in_executor(None, chime_fn)      # "I am listening again"
+                                st["last"] = time.time()
+
+            async def watchdog():
+                start = time.time()
+                while not st["done"]:
+                    await asyncio.sleep(0.1)
+                    if not player.busy() and time.time() - st["last"] > FOLLOWUP_SECONDS:
+                        break
+                    if time.time() - start > 600:
+                        break
+
+            tasks = [asyncio.create_task(c()) for c in (sender, receiver, watchdog)]
+            try:
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for d in done:
+                    d.result()                          # surface errors
+            finally:
+                st["done"] = True
+                for t in tasks:
+                    t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+
+    try:
+        asyncio.run(session_main())
+    except Exception as e:
+        print(f"[live] ended: {str(e)[:150]}")
+    while player.busy():
+        time.sleep(0.05)
+    return st["spoke"]
+
+
 # ---------------------------------------------------------------- main loop
 def main():
     global client
@@ -553,6 +720,9 @@ def main():
         chime.play()
         time.sleep(chime.get_length() + 0.05)
     thinking = Thinking(make_beep(660, 70, 0.18))
+    live_player = LivePlayer() if LIVE else None
+    if LIVE:
+        print(f"[live] mode ON, model {LIVE_MODEL}")
     threading.Thread(target=warm_cache, daemon=True).start()
     threshold = calibrate()
     speak_phrase(speaker, "ready", "en")
@@ -600,9 +770,18 @@ def main():
                 speak_phrase(speaker, "greeting", last_lang)
                 speaker.wait()
                 listening_chime()
-                active_until = time.time() + FOLLOWUP_SECONDS
+                if LIVE and run_live(None, live_player, listening_chime):
+                    active_until = 0                  # the live session handled the whole conversation
+                else:
+                    active_until = time.time() + FOLLOWUP_SECONDS
                 continue
 
+            if LIVE:                                  # question came with the wake word: answer it live
+                thinking.stop()
+                if run_live(rest, live_player, listening_chime):
+                    active_until = 0
+                    continue
+                print("[live] unavailable, using the standard pipeline")
             thinking.start()
             answer(rest, speaker, on_speech=thinking.stop)
             speaker.wait()
