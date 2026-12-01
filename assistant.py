@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Taxadvisor AI - Sri Lankan tax voice assistant (Alexa-style) for Raspberry Pi.
+Taxa - Sri Lankan tax voice assistant (Alexa-style) for Raspberry Pi.
 
 Flow:  mic -> voice detection -> Gemini speech-to-text -> wake word check
        -> Gemini chat (streamed) -> sentence-by-sentence text-to-speech -> speaker
@@ -10,7 +10,9 @@ Languages: English, Sinhala, Tamil.  Topic: Sri Lankan tax only (enforced by pro
 import argparse
 import asyncio
 import base64
+import hashlib
 import io
+import json
 import os
 import queue
 import re
@@ -59,7 +61,8 @@ LIVE = os.getenv("LIVE", "0").strip().lower() in ("1", "true", "yes", "on")
 LIVE_MODEL = os.getenv("LIVE_MODEL", "gemini-3.8-live")
 LIVE_VOICE = os.getenv("LIVE_VOICE", os.getenv("TTS_VOICE", "Kore"))
 LIVE_ALWAYS = os.getenv("LIVE_ALWAYS", "1").strip().lower() in ("1", "true", "yes", "on")   # stay connected, no separate wake step
-LIVE_SILENCE_MS = int(os.getenv("LIVE_SILENCE_MS", "600"))   # how long you must pause before it answers
+LIVE_DEBUG = os.getenv("LIVE_DEBUG", "0").strip() in ("1", "true", "yes")
+LIVE_SILENCE_MS = int(os.getenv("LIVE_SILENCE_MS", "500"))   # how long you must pause before it answers
 FOLLOWUP_SECONDS = float(os.getenv("FOLLOWUP_SECONDS", "8"))
 MIN_THRESHOLD = float(os.getenv("MIN_THRESHOLD", "500"))
 MAX_THRESHOLD = float(os.getenv("MAX_THRESHOLD", "1200"))   # calibration can never set the trigger higher than this
@@ -67,8 +70,7 @@ SILENCE_SECONDS = float(os.getenv("SILENCE_SECONDS", "1.0"))
 INPUT_DEVICE = os.getenv("INPUT_DEVICE")
 INPUT_DEVICE = int(INPUT_DEVICE) if INPUT_DEVICE not in (None, "") else None
 WAKE_WORDS = [w.strip().lower() for w in os.getenv(
-    "WAKE_WORDS", "hey tax advisor,tax advisor,taxadvisor,tax adviser,"
-                  "ටැක්ස් ඇඩ්වයිසර්,ටැක්ස් අඩ්වයිසර්,ටැක්ස් ඇඩ්වයිසර,டாக்ஸ் அட்வைசர்").split(",") if w.strip()]
+    "WAKE_WORDS", "hey taxa,හේයි ටැක්සා,ஹே டாக்சா").split(",") if w.strip()]
 RESPONSE_DEADLINE_SECONDS = float(os.getenv("RESPONSE_DEADLINE_SECONDS", "30"))   # whole turn: STT + chat
 PER_ATTEMPT_SECONDS = float(os.getenv("PER_ATTEMPT_SECONDS", "12"))               # one model try
 CACHE_DIR = BASE / "cache"
@@ -87,9 +89,9 @@ SYSTEM_PROMPT = (BASE / "prompt.txt").read_text(encoding="utf-8")
 # Fixed phrases, pre-recorded to CACHE_DIR so they still play when the internet is down.
 PHRASES = {
     "ready": {
-        "en": "Taxadvisor AI is ready. Say, Hey Tax Advisor.",
-        "si": "ටැක්ස් ඇඩ්වයිසර් සූදානම්. හේයි ටැක්ස් ඇඩ්වයිසර් කියා කතා කරන්න.",
-        "ta": "டாக்ஸ் அட்வைசர் தயாராக உள்ளது. ஹே டாக்ஸ் அட்வைசர் என்று சொல்லுங்கள்."},
+        "en": "Taxa is ready. Say, Hey Taxa.",
+        "si": "ටැක්සා සූදානම්. හේයි ටැක්සා කියා කතා කරන්න.",
+        "ta": "டாக்சா தயாராக உள்ளது. ஹே டாக்சா என்று சொல்லுங்கள்."},
     "greeting": {
         "en": "Yes, how can I help with Sri Lankan tax?",
         "si": "ඔව්, ශ්‍රී ලංකාවේ බදු ගැන මම ඔබට උදව් කරන්නේ කෙසේද?",
@@ -207,7 +209,8 @@ def alert():
 
 
 def phrase_path(key: str, lang: str) -> Path:
-    return CACHE_DIR / f"{key}_{lang}_{TTS_VOICE}.audio"
+    h = hashlib.md5(PHRASES[key][lang].encode("utf-8")).hexdigest()[:8]
+    return CACHE_DIR / f"{key}_{lang}_{TTS_VOICE}_{h}.audio"
 
 
 def store_phrase(key: str, lang: str, data: bytes):
@@ -415,7 +418,7 @@ def transcribe(audio: np.ndarray) -> str:
     wav_bytes = buf.getvalue()
     contents = [types.Part.from_bytes(data=wav_bytes, mime_type="audio/wav"),
                   "Transcribe this audio exactly as spoken. Context: a Sri Lankan tax question to a voice "
-                  "assistant called 'Hey Tax Advisor' (terms: PAYE, APIT, VAT, SSCL, TIN). " + lang_hint +
+                  "assistant called 'Taxa', woken by 'Hey Taxa' (terms: PAYE, APIT, VAT, SSCL, TIN). " + lang_hint +
                   " Output ONLY the transcript. If there is no clear speech, output nothing."]
     r = with_fallback(STT_MODEL, lambda m, ms: client.models.generate_content(
         model=m, contents=contents,
@@ -574,7 +577,7 @@ _live_client = None
 
 def run_live(first_text, player, chime_fn) -> bool:
     """One spoken conversation over the Live API. first_text is sent immediately (the part of the wake
-    sentence after 'Hey Tax Advisor'); otherwise the mic is streamed. Ends after FOLLOWUP_SECONDS of
+    sentence after 'Hey Taxa'); otherwise the mic is streamed. Ends after FOLLOWUP_SECONDS of
     quiet. Returns True if the assistant spoke (so the caller must not answer again)."""
     global _live_client
     st = {"spoke": False, "done": False, "last": time.time(), "t0": None}
@@ -685,14 +688,48 @@ def run_live(first_text, player, chime_fn) -> bool:
 
 ALWAYS_RULES = """
 
-ALWAYS-LISTENING RULES (highest priority):
-You are connected continuously and hear everything said near the device. Reply ONLY when the speaker clearly
-addresses you ("Hey Tax Advisor", "Tax Advisor", or the Sinhala/Tamil equivalents) or is plainly continuing a
-conversation with you within about 10 seconds of your last answer. For background talk, TV, other people
-talking to each other, or noise, give NO response at all - stay completely silent and do not explain why.
-After the wake phrase, answer the question quickly and briefly."""
+LIVE STREAM RULES (highest priority):
+Your name is Taxa. The device sends you audio only after the user said the wake phrase "Hey Taxa" (that phrase is
+removed before you hear it), and for a short follow-up window after each of your answers. Whatever the user asks
+now is addressed to you: answer it right away, briefly. Never greet or ask "how can I help" unprompted. If you
+only hear noise, silence or unclear sounds, say nothing at all."""
 
 _live_box = {"handle": None}      # session-resumption handle so a dropped connection keeps its context
+
+
+class WakeWord:
+    """Offline 'Hey Taxa' detector (Vosk small model, grammar-restricted): runs on the Pi, no network, ~20 ms."""
+    PATTERN = re.compile(r"\b(hey )?(taxa|tax a)\b")
+
+    def __init__(self):
+        from vosk import Model, KaldiRecognizer, SetLogLevel
+        SetLogLevel(-1)
+        path = os.getenv("WAKE_MODEL", str(BASE / "models" / "vosk-model-small-en-us-0.15"))
+        self._Rec = KaldiRecognizer
+        self.model = Model(path)
+        self.grammar = json.dumps(["hey taxa", "hey tax a", "taxa", "tax a", "[unk]"])
+        self.reset()
+
+    def reset(self):
+        self.rec = self._Rec(self.model, RATE, self.grammar)
+
+    def feed(self, pcm: bytes) -> bool:
+        if self.rec.AcceptWaveform(pcm):
+            text = json.loads(self.rec.Result()).get("text", "")
+        else:
+            text = json.loads(self.rec.PartialResult()).get("partial", "")
+        if self.PATTERN.search(text):
+            self.reset()
+            return True
+        return False
+
+
+def make_wake_detector():
+    try:
+        return WakeWord()
+    except Exception as e:
+        print(f"[wake] offline wake-word detector unavailable ({str(e)[:100]})")
+        return None
 
 
 def _always_cfg():
@@ -709,54 +746,75 @@ def _always_cfg():
         context_window_compression=types.ContextWindowCompressionConfig(sliding_window=types.SlidingWindow()))
 
 
-async def _always_session(player, chime_fn, threshold, max_seconds=None):
-    """One connection of the always-on session. Returns when the server asks us to reconnect."""
+async def _always_session(player, chime_fn, threshold, detector, wake_fn=None, max_seconds=None):
+    """One connection of the always-on session. Audio is streamed only while the 'gate' is open:
+    it opens when the offline detector hears 'Hey Taxa' and closes after FOLLOWUP_SECONDS of quiet."""
     global _live_client
     if _live_client is None:
         _live_client = genai.Client(api_key=API_KEY, http_options=types.HttpOptions(api_version="v1beta"))
     loop = asyncio.get_running_loop()
-    mic_q = asyncio.Queue(maxsize=300)
-    st = {"open": False, "quiet": 0, "done": False}
-    pre = []
-    hang = max(4, int((LIVE_SILENCE_MS + 400) / 100))          # keep sending ~1 s of quiet after speech ends
+    out_q = asyncio.Queue(maxsize=300)
+    work_q = queue.Queue(maxsize=100)
+    st = {"open": False, "pending": False, "last_voice": 0.0, "reply_done": 0.0, "done": False}
 
     def push(b):
         try:
-            loop.call_soon_threadsafe(mic_q.put_nowait, b)
+            loop.call_soon_threadsafe(out_q.put_nowait, b)
         except Exception:
             pass
 
-    def on_mic(indata, frames, t, status):                      # runs on the audio thread, 100 ms blocks
-        if st["done"]:
-            return
-        if player.gated():                                      # never stream our own voice
-            st["open"] = False; st["quiet"] = 0; pre.clear()
-            return
-        b = indata.tobytes()
-        level = float(np.sqrt(np.mean(indata.astype(np.float32) ** 2)))
-        if st["open"]:
-            push(b)
-            st["quiet"] = st["quiet"] + 1 if level < threshold * 0.7 else 0
-            if st["quiet"] >= hang:
-                st["open"] = False; pre.clear()
-        else:
-            pre.append(b); del pre[:-3]                         # 300 ms pre-roll so the first syllable survives
-            if level > threshold:
-                st["open"] = True; st["quiet"] = 0
-                for x in pre:
-                    push(x)
+    def on_mic(indata, frames, t, status):                      # audio thread: just hand the block over
+        if not st["done"]:
+            try:
+                work_q.put_nowait(indata.tobytes())
+            except queue.Full:
+                pass
+
+    def worker():                                               # gate logic + wake word, off the audio thread
+        pre = []
+        while not st["done"]:
+            try:
+                b = work_q.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            now = time.time()
+            if player.gated():                                  # never listen to our own voice
                 pre.clear()
+                continue
+            level = float(np.sqrt(np.mean(np.frombuffer(b, dtype=np.int16).astype(np.float32) ** 2)))
+            if st["open"]:
+                push(b)
+                if level > threshold:
+                    st["last_voice"] = now; st["pending"] = True
+                idle_from = max(st["last_voice"], st["reply_done"])
+                if (not st["pending"] and now - idle_from > FOLLOWUP_SECONDS) or \
+                   (st["pending"] and now - st["last_voice"] > 20):      # nothing came back: give up waiting
+                    st["open"] = False; st["pending"] = False
+                    detector.reset(); pre.clear()
+                    print("[live] gate closed - say 'Hey Taxa'")
+            else:
+                pre.append(b); del pre[:-30]                    # keep the last 3 s so the whole sentence is sent
+                if detector.feed(b):
+                    print("[wake] Hey Taxa")
+                    if wake_fn:
+                        wake_fn()                               # instant "I heard you" tick (not gated)
+                    st["open"] = True; st["pending"] = False
+                    st["last_voice"] = now; st["reply_done"] = now
+                    for x in pre[-3:]:                          # 0.3 s lead-in only: the wake phrase itself is not sent
+                        push(x)
+                    pre.clear()
 
     async with _live_client.aio.live.connect(model=LIVE_MODEL, config=_always_cfg()) as sess:
-        print(f"[live] connected, always listening ({LIVE_MODEL})")
+        print(f"[live] connected ({LIVE_MODEL}); say 'Hey Taxa'")
         t_start = time.time()
+        threading.Thread(target=worker, daemon=True).start()
 
         async def sender():
             with sd.InputStream(samplerate=RATE, channels=1, dtype="int16", blocksize=1600,
                                 device=INPUT_DEVICE, callback=on_mic):
                 while not st["done"]:
                     try:
-                        chunk = await asyncio.wait_for(mic_q.get(), 0.2)
+                        chunk = await asyncio.wait_for(out_q.get(), 0.2)
                     except asyncio.TimeoutError:
                         if max_seconds and time.time() - t_start > max_seconds:
                             return
@@ -775,6 +833,8 @@ async def _always_session(player, chime_fn, threshold, max_seconds=None):
                     if u is not None and u.new_handle:
                         _live_box["handle"] = u.new_handle
                     sc = m.server_content
+                    if LIVE_DEBUG and sc and sc.input_transcription and sc.input_transcription.text:
+                        print(f"[live-debug] heard so far: {sc.input_transcription.text!r}")
                     if m.data:
                         if first:
                             first = False
@@ -796,6 +856,8 @@ async def _always_session(player, chime_fn, threshold, max_seconds=None):
                                 while player.busy():
                                     await asyncio.sleep(0.02)
                                 await loop.run_in_executor(None, chime_fn)     # "listening again"
+                            st["pending"] = False
+                            st["reply_done"] = time.time()
 
         tasks = [asyncio.create_task(sender()), asyncio.create_task(receiver())]
         try:
@@ -809,13 +871,13 @@ async def _always_session(player, chime_fn, threshold, max_seconds=None):
             await asyncio.gather(*tasks, return_exceptions=True)
 
 
-def run_live_always(player, chime_fn, threshold, max_seconds=None, once=False):
+def run_live_always(player, chime_fn, threshold, detector, wake_fn=None, max_seconds=None, once=False):
     """Keep one Live session open forever; reconnect on any drop. Never returns unless once=True."""
     fails = 0
     while True:
         began = time.time()
         try:
-            asyncio.run(_always_session(player, chime_fn, threshold, max_seconds))
+            asyncio.run(_always_session(player, chime_fn, threshold, detector, wake_fn, max_seconds))
             fails = 0
         except KeyboardInterrupt:
             raise
@@ -854,8 +916,8 @@ def main():
     alert_sounds[:] = [make_beep(440, 220), make_beep(330, 320)]
 
     if args.test_speaker:
-        for t in ["Hello, this is Taxadvisor AI.", "ආයුබෝවන්, මම ටැක්ස් ඇඩ්වයිසර්.",
-                  "வணக்கம், நான் டாக்ஸ் அட்வைசர்."]:
+        for t in ["Hello, this is Taxa.", "ආයුබෝවන්, මම ටැක්සා.",
+                  "வணக்கம், நான் டாக்சா."]:
             speaker.say(t)
         speaker.wait()
         return
@@ -877,9 +939,10 @@ def main():
     listening_chime()
     print(f"\nListening. Wake words: {', '.join(WAKE_WORDS)}\n")
 
-    if LIVE and LIVE_ALWAYS:                  # always-on Live session: no separate wake-word step at all
+    detector = make_wake_detector() if (LIVE and LIVE_ALWAYS) else None
+    if detector:                              # always-on Live session, offline wake word, no STT step at all
         try:
-            run_live_always(live_player, listening_chime, threshold)
+            run_live_always(live_player, listening_chime, threshold, detector, wake_fn=make_beep(660, 90, 0.25).play)
         except KeyboardInterrupt:
             print("\nBye")
         return

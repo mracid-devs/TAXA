@@ -11,6 +11,9 @@ python3 -m venv venv
 ./venv/bin/pip install --upgrade pip
 ./venv/bin/pip install -r requirements.txt
 
+# offline wake-word model ("Hey Taxa" detection runs on the Pi)
+mkdir -p models && [ -d models/vosk-model-small-en-us-0.15 ] || { curl -sSfL -o models/m.zip https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip && unzip -q models/m.zip -d models && rm models/m.zip; }
+
 [ -f .env ] || { cp .env.example .env; chmod 600 .env; echo ">> Edit .env and paste your Gemini key: nano .env"; }
 
 # systemd service so it starts on boot
