@@ -54,6 +54,7 @@ STORY_MARKER = "[STORY]"
 STORY_TEMPERATURE = 0.8
 FOLLOWUP_SECONDS = float(os.getenv("FOLLOWUP_SECONDS", "8"))
 MIN_THRESHOLD = float(os.getenv("MIN_THRESHOLD", "500"))
+MAX_THRESHOLD = float(os.getenv("MAX_THRESHOLD", "1200"))   # calibration can never set the trigger higher than this
 SILENCE_SECONDS = float(os.getenv("SILENCE_SECONDS", "1.0"))
 INPUT_DEVICE = os.getenv("INPUT_DEVICE")
 INPUT_DEVICE = int(INPUT_DEVICE) if INPUT_DEVICE not in (None, "") else None
@@ -373,11 +374,11 @@ def calibrate():
     with sd.InputStream(samplerate=RATE, channels=1, dtype="int16",
                         blocksize=BLOCK, device=INPUT_DEVICE) as stream:
         levels = []
-        for _ in range(int(1.0 * RATE / BLOCK)):
+        for _ in range(int(1.5 * RATE / BLOCK)):
             b, _ = stream.read(BLOCK)
             levels.append(float(np.sqrt(np.mean(b.astype(np.float32) ** 2))))
-    noise = float(np.mean(levels))
-    thr = max(MIN_THRESHOLD, noise * 3)
+    noise = float(np.median(levels))          # median: a cough or voice during startup can't inflate it
+    thr = min(max(MIN_THRESHOLD, noise * 3), MAX_THRESHOLD)
     print(f"[mic] noise floor {noise:.0f}, threshold {thr:.0f}")
     return thr
 
