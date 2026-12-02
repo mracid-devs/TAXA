@@ -62,6 +62,7 @@ LIVE_MODEL = os.getenv("LIVE_MODEL", "gemini-3.8-live")
 LIVE_VOICE = os.getenv("LIVE_VOICE", os.getenv("TTS_VOICE", "Kore"))
 LIVE_ALWAYS = os.getenv("LIVE_ALWAYS", "1").strip().lower() in ("1", "true", "yes", "on")   # stay connected, no separate wake step
 LIVE_FOLLOWUP_SECONDS = float(os.getenv("LIVE_FOLLOWUP_SECONDS", "30"))   # conversation stays open this long after each answer
+LIVE_KEEPALIVE_SECONDS = float(os.getenv("LIVE_KEEPALIVE_SECONDS", "5"))   # silent ping so the server never drops an idle session
 LIVE_DEBUG = os.getenv("LIVE_DEBUG", "0").strip() in ("1", "true", "yes")
 LIVE_SILENCE_MS = int(os.getenv("LIVE_SILENCE_MS", "500"))   # how long you must pause before it answers
 FOLLOWUP_SECONDS = float(os.getenv("FOLLOWUP_SECONDS", "8"))
@@ -811,6 +812,8 @@ async def _always_session(player, chime_fn, threshold, detector, wake_fn=None, m
         threading.Thread(target=worker, daemon=True).start()
 
         async def sender():
+            silence = bytes(3200)                               # 100 ms of digital silence
+            last_sent = time.time()
             with sd.InputStream(samplerate=RATE, channels=1, dtype="int16", blocksize=1600,
                                 device=INPUT_DEVICE, callback=on_mic):
                 while not st["done"]:
@@ -819,8 +822,13 @@ async def _always_session(player, chime_fn, threshold, detector, wake_fn=None, m
                     except asyncio.TimeoutError:
                         if max_seconds and time.time() - t_start > max_seconds:
                             return
+                        if time.time() - last_sent >= LIVE_KEEPALIVE_SECONDS:      # idle: keep the session alive
+                            await sess.send_realtime_input(
+                                audio=types.Blob(data=silence, mime_type=f"audio/pcm;rate={RATE}"))
+                            last_sent = time.time()
                         continue
                     await sess.send_realtime_input(audio=types.Blob(data=chunk, mime_type=f"audio/pcm;rate={RATE}"))
+                    last_sent = time.time()
 
         async def receiver():
             heard = said = ""
