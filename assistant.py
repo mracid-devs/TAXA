@@ -70,7 +70,7 @@ MIN_THRESHOLD = float(os.getenv("MIN_THRESHOLD", "500"))
 MAX_THRESHOLD = float(os.getenv("MAX_THRESHOLD", "1200"))   # calibration can never set the trigger higher than this
 SILENCE_SECONDS = float(os.getenv("SILENCE_SECONDS", "1.0"))
 INPUT_DEVICE = os.getenv("INPUT_DEVICE")
-INPUT_DEVICE = int(INPUT_DEVICE) if INPUT_DEVICE not in (None, "") else None
+INPUT_DEVICE = None if INPUT_DEVICE in (None, "") else (int(INPUT_DEVICE) if INPUT_DEVICE.isdigit() else INPUT_DEVICE)   # number or name, e.g. "cap"
 WAKE_WORDS = [w.strip().lower() for w in os.getenv(
     "WAKE_WORDS", "hey taxa,හේයි ටැක්සා,ஹே டாக்சா").split(",") if w.strip()]
 RESPONSE_DEADLINE_SECONDS = float(os.getenv("RESPONSE_DEADLINE_SECONDS", "30"))   # whole turn: STT + chat
@@ -720,6 +720,9 @@ class WakeWord:
             text = json.loads(self.rec.Result()).get("text", "")
         else:
             text = json.loads(self.rec.PartialResult()).get("partial", "")
+        if LIVE_DEBUG and text and text != getattr(self, "_last", None):
+            print(f"[wake-debug] hears: {text!r}")
+        self._last = text
         if self.PATTERN.search(text):
             self.reset()
             return True
