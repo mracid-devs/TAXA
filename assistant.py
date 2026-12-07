@@ -896,6 +896,8 @@ def run_live_always(player, chime_fn, threshold, detector, wake_fn=None, max_sec
         except Exception as e:
             fails = 0 if time.time() - began > 30 else fails + 1       # a long-lived session that ends is normal
             print(f"[live] connection lost: {str(e)[:120]} (retry {fails})")
+            if "session not found" in str(e).lower() or fails >= 3:
+                _live_box["handle"] = None                             # stale resumption handle: start a fresh session
             if fails >= 3:
                 alert()                                                  # tone: cannot reach the service
         if once:
